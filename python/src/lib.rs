@@ -448,13 +448,27 @@ impl Client {
 
     /// Diagnóstico del listener de payout (solo lectura).
     fn commission_listener_status(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let cached_entries = self.commission_cache.read()
-            .map(|cache| cache.len()).unwrap_or(0);
+        // Read-only key diagnostics: expose exactly which symbol/instrument
+        // pairs reached the live cache, without exposing account credentials.
+        let cache_entries = self.commission_cache.read()
+            .map(|cache| {
+                cache.iter().map(|((symbol, instrument_type), (commission, received_at))| {
+                    serde_json::json!({
+                        "symbol": symbol,
+                        "instrument_type": instrument_type,
+                        "commission_value": commission,
+                        "payout_percent": 100.0 - commission,
+                        "age_ms": received_at.elapsed().as_millis() as u64
+                    })
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default();
+        let cached_entries = cache_entries.len();
         let status = serde_json::json!({
             "listener_started": self.commission_listener_started.load(Ordering::Relaxed),
             "events_seen": self.commission_events_seen.load(Ordering::Relaxed),
             "commission_updates_seen": self.commission_updates_seen.load(Ordering::Relaxed),
-            "cached_entries": cached_entries
+            "cached_entries": cached_entries,
+            "cache_keys": cache_entries
         });
         json_to_py(py, &status)
     }
