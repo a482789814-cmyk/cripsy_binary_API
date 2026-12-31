@@ -1024,20 +1024,60 @@ async fn enrutar_evento(frame: &crate::transport::websocket::WsFrame, ctx: &Ctx)
             }
         }
         msg::COMMISSION_CHANGED => {
-            let active_id = frame
-                .msg
-                .get("active_id")
-                .and_then(|a| a.as_i64())
-                .unwrap_or(0) as u32;
-            let catalogo = catalogo.read().await;
-            if let Some(symbol) = catalogo
+            // El bróker puede enviar el identificador con cualquiera de estos
+            // nombres y como número o texto. No descartar el evento si falta
+            // active_id: se intenta resolver con instrument_active_id/active_name.
+            let active_id = ["active_id", "instrument_active_id"]
                 .iter()
-                .find(|a| a.opcode == active_id)
-                .map(|a| a.symbol.clone())
-            {
+                .find_map(|key| {
+                    let value = frame.msg.get(*key)?;
+                    value
+                        .as_u64()
+                        .map(|v| v as u32)
+                        .or_else(|| value.as_i64().map(|v| v as u32))
+                        .or_else(|| value.as_str()?.parse::<u32>().ok())
+                })
+                .unwrap_or(0);
+
+            let symbol_from_catalog = if active_id > 0 {
+                let catalogo = catalogo.read().await;
+                catalogo
+                    .iter()
+                    .find(|a| a.opcode == active_id)
+                    .map(|a| a.symbol.clone())
+            } else {
+                None
+            };
+            let symbol_from_frame = frame
+                .msg
+                .get("active_name")
+                .or_else(|| frame.msg.get("symbol"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(mapper::simbolo_desde_nombre);
+            let symbol = symbol_from_catalog.or(symbol_from_frame);
+
+            if let Some(symbol) = symbol {
                 if let Some(cambio) = mapper::comision_desde_frame(&symbol, &frame.msg) {
+                    tracing::debug!(
+                        active_id,
+                        symbol = %cambio.symbol,
+                        instrument_type = %cambio.instrument_type,
+                        commission_value = ?cambio.commission_value,
+                        "IQ Option commission-changed frame parsed"
+                    );
                     let _ = eventos.send(Event::CommissionChanged(cambio));
+                } else {
+                    tracing::warn!(active_id, "IQ Option commission-changed frame could not be parsed");
                 }
+            } else {
+                tracing::warn!(
+                    active_id,
+                    active_name = ?frame.msg.get("active_name").and_then(|v| v.as_str()),
+                    instrument_active_id = ?frame.msg.get("instrument_active_id"),
+                    instrument_type = ?frame.msg.get("instrument_type"),
+                    "IQ Option commission-changed frame did not match catalog"
+                );
             }
         }
         _ => {
