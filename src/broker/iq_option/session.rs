@@ -1068,7 +1068,10 @@ async fn enrutar_evento(frame: &crate::transport::websocket::WsFrame, ctx: &Ctx)
                     );
                     let _ = eventos.send(Event::CommissionChanged(cambio));
                 } else {
-                    tracing::warn!(active_id, "IQ Option commission-changed frame could not be parsed");
+                    tracing::warn!(
+                        active_id,
+                        "IQ Option commission-changed frame could not be parsed"
+                    );
                 }
             } else {
                 tracing::warn!(
