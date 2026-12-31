@@ -232,6 +232,23 @@ impl IqOptionBroker {
             *c = activos;
         }
 
+        // ---------- suscripción a cambios de comisión (payout) ----------
+        // IQ Option publica commission-changed por tipo de instrumento.
+        // Se registra con suscripciones para que se reproduzca tras reconexión.
+        for instrumento in ["binary-option", "turbo-option", "digital-option"] {
+            broker
+                .suscribir(
+                    &format!("comision:{instrumento}"),
+                    msg::SUBSCRIBE_MESSAGE,
+                    &json!({
+                        "name": msg::COMMISSION_CHANGED,
+                        "version": "1.0",
+                        "params": { "routingFilters": { "instrument_type": instrumento } }
+                    }),
+                )
+                .await?;
+        }
+
         // ---------- suscripción a cierres de cartera (digital y demás) ----------
         for instrumento in ["digital-option", "binary-option", "trading"] {
             broker
