@@ -49,3 +49,28 @@ jobs:
         with:
           name: docs-site
           path: docs/site
+
+  python-wheel:
+    name: Build and verify Python wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install maturin
+        run: python -m pip install --upgrade maturin
+      - name: Build wheel
+        working-directory: python
+        run: maturin build --release --compatibility linux --out dist
+      - name: Install and verify wheel
+        working-directory: python
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          python -c "from cripsy_binary_api import Client; assert hasattr(Client, 'latest_commission'); print('latest_commission available')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cripsy-binary-api-python-wheel
+          path: python/dist/*.whl
+          if-no-files-found: error
