@@ -32,6 +32,8 @@ estado = cliente.latest_commission(
 )
 # estado["payout_percent"] = 100 - estado["commission_value"]
 # Solo considerar el dato si estado["found"] y estado["fresh"] son True.
+if not estado["found"] or not estado["fresh"]:
+    raise RuntimeError("Payout no disponible o desactualizado; no enviar orden")
 ```
 
 La caché puede estar vacía hasta que IQ Option publique el primer evento para
