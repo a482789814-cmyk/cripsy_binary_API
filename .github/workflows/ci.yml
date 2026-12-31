@@ -28,6 +28,15 @@ jobs:
       - name: Build variante blocking
         run: cargo build --no-default-features --features blocking
 
+  python-bindings:
+    name: Python bindings compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compilar extensión PyO3
+        run: cargo check --manifest-path python/Cargo.toml
+
   documentacion:
     name: Documentacion navegable
     runs-on: ubuntu-latest
