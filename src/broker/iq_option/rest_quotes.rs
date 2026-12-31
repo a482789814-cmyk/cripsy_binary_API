@@ -157,7 +157,7 @@ async fn download_with_page_size(
         }
 
         let antes = quotes.len();
-        quotes.extend(pagina.iter().cloned().filter(|q| q.at_ms >= from_ms));
+        quotes.extend(pagina.iter().filter(|q| q.at_ms >= from_ms).cloned());
         quotes.sort_by_key(|q| (q.at_ms, q.sequence));
         quotes.dedup_by_key(|q| q.sequence);
 
