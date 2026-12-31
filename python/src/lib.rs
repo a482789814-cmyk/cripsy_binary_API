@@ -10,7 +10,7 @@
 //! renombran ni se recalculan valores.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -95,6 +95,9 @@ pub struct Client {
     rt: Arc<Runtime>,
     name: String,
     commission_cache: Arc<StdRwLock<HashMap<(String, String), (f64, Instant)>>>,
+    commission_listener_started: Arc<AtomicBool>,
+    commission_events_seen: Arc<AtomicU64>,
+    commission_updates_seen: Arc<AtomicU64>,
 }
 
 impl Client {
@@ -102,35 +105,58 @@ impl Client {
         let name = broker.name().to_string();
         let broker = Arc::new(Mutex::new(broker));
         let commission_cache = Arc::new(StdRwLock::new(HashMap::new()));
+        let listener_started = Arc::new(AtomicBool::new(false));
+        let events_seen = Arc::new(AtomicU64::new(0));
+        let updates_seen = Arc::new(AtomicU64::new(0));
 
-        // El stream broadcast tiene un receptor independiente. Solo se bloquea
-        // el mutex para crear el stream; el listener nunca lo conserva mientras
-        // espera eventos, por lo que buy()/balance()/otros métodos no quedan
-        // bloqueados por el monitoreo del payout.
+        // Listener مستقل: no mantiene el mutex del broker mientras espera.
+        // Si el stream termina o falla al crearse, vuelve a intentarlo con pausa.
         let broker_events = Arc::clone(&broker);
         let cache_events = Arc::clone(&commission_cache);
+        let started_flag = Arc::clone(&listener_started);
+        let events_counter = Arc::clone(&events_seen);
+        let updates_counter = Arc::clone(&updates_seen);
         rt.spawn(async move {
-            let mut stream = {
-                let guard = broker_events.lock().await;
-                match guard.events().await {
-                    Ok(stream) => stream,
-                    Err(_) => return,
-                }
-            };
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let stream_result = {
+                    let guard = broker_events.lock().await;
+                    guard.events().await
+                };
+                let mut stream = match stream_result {
+                    Ok(stream) => {
+                        started_flag.store(true, Ordering::Relaxed);
+                        backoff = Duration::from_secs(1);
+                        stream
+                    }
+                    Err(err) => {
+                        eprintln!("commission listener: events() failed: {err}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                };
 
-            while let Some(event) = stream.next().await {
-                if let Event::CommissionChanged(change) = event {
-                    if let Some(value) = change.commission_value {
-                        if value.is_finite() && (0.0..=100.0).contains(&value) {
-                            if let Ok(mut cache) = cache_events.write() {
-                                cache.insert(
-                                    (change.symbol, change.instrument_type),
-                                    (value, Instant::now()),
-                                );
+                while let Some(event) = stream.next().await {
+                    events_counter.fetch_add(1, Ordering::Relaxed);
+                    if let Event::CommissionChanged(change) = event {
+                        if let Some(value) = change.commission_value {
+                            if value.is_finite() && (0.0..=100.0).contains(&value) {
+                                if let Ok(mut cache) = cache_events.write() {
+                                    cache.insert(
+                                        (change.symbol, change.instrument_type),
+                                        (value, Instant::now()),
+                                    );
+                                    updates_counter.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
                 }
+
+                eprintln!("commission listener: event stream ended; resubscribing");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         });
 
@@ -139,6 +165,9 @@ impl Client {
             rt: Arc::new(rt),
             name,
             commission_cache,
+            commission_listener_started: listener_started,
+            commission_events_seen: events_seen,
+            commission_updates_seen: updates_seen,
         }
     }
 }
@@ -415,6 +444,19 @@ impl Client {
             })
             .map_err(broker_error)?;
         to_py(py, &ticks)
+    }
+
+    /// Diagnóstico del listener de payout (solo lectura).
+    fn commission_listener_status(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let cached_entries = self.commission_cache.read()
+            .map(|cache| cache.len()).unwrap_or(0);
+        let status = serde_json::json!({
+            "listener_started": self.commission_listener_started.load(Ordering::Relaxed),
+            "events_seen": self.commission_events_seen.load(Ordering::Relaxed),
+            "commission_updates_seen": self.commission_updates_seen.load(Ordering::Relaxed),
+            "cached_entries": cached_entries
+        });
+        json_to_py(py, &status)
     }
 
     /// Lee el último payout observado sin bloquear el mutex del bróker.
