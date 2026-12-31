@@ -380,6 +380,38 @@ impl Client {
         to_py(py, &ticks)
     }
 
+    /// Recibe cambios de comisión publicados por IQ Option durante `seconds`.
+    /// Devuelve symbol, instrument_type y commission_value; no ejecuta órdenes.
+    #[pyo3(signature = (seconds=1.0))]
+    fn commission_changes(&self, py: Python<'_>, seconds: f64) -> PyResult<PyObject> {
+        let broker = Arc::clone(&self.broker);
+        let rt = Arc::clone(&self.rt);
+        let cambios = py
+            .allow_threads(move || {
+                rt.block_on(async move {
+                    let b = broker.lock().await;
+                    let mut eventos = b.events().await?;
+                    let deadline =
+                        tokio::time::Instant::now() + Duration::from_secs_f64(seconds.max(0.1));
+                    let mut salida = Vec::new();
+                    loop {
+                        let restante = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if restante.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(restante, eventos.next()).await {
+                            Ok(Some(Event::CommissionChanged(cambio))) => salida.push(cambio),
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    Ok::<_, BrokerError>(salida)
+                })
+            })
+            .map_err(broker_error)?;
+        to_py(py, &cambios)
+    }
+
     /// Compra rise/fall (`direction="call"` o `"put"`). Devuelve el id de orden.
     #[pyo3(signature = (symbol, amount, direction="call", minutes=1))]
     fn buy(
