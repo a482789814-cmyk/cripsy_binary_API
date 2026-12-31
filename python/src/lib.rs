@@ -9,9 +9,10 @@
 //! que el dominio Rust (`symbol`, `close`, `profit_percent`, ...). No se
 //! renombran ni se recalculan valores.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use std::time::Duration;
 
 use ::cripsy_binary_api::broker::{
     AccountSelection, Broker, BrokerError, BrokerParams, DerivBroker, DerivConfig, IqOptionBroker,
@@ -93,15 +94,51 @@ pub struct Client {
     broker: Arc<Mutex<Box<dyn Broker>>>,
     rt: Arc<Runtime>,
     name: String,
+    commission_cache: Arc<StdRwLock<HashMap<(String, String), (f64, Instant)>>>,
 }
 
 impl Client {
     fn construir(rt: Runtime, broker: Box<dyn Broker>) -> Self {
         let name = broker.name().to_string();
+        let broker = Arc::new(Mutex::new(broker));
+        let commission_cache = Arc::new(StdRwLock::new(HashMap::new()));
+
+        // El stream broadcast tiene un receptor independiente. Solo se bloquea
+        // el mutex para crear el stream; el listener nunca lo conserva mientras
+        // espera eventos, por lo que buy()/balance()/otros métodos no quedan
+        // bloqueados por el monitoreo del payout.
+        let broker_events = Arc::clone(&broker);
+        let cache_events = Arc::clone(&commission_cache);
+        rt.spawn(async move {
+            let mut stream = {
+                let guard = broker_events.lock().await;
+                match guard.events().await {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                }
+            };
+
+            while let Some(event) = stream.next().await {
+                if let Event::CommissionChanged(change) = event {
+                    if let Some(value) = change.commission_value {
+                        if value.is_finite() && (0.0..=100.0).contains(&value) {
+                            if let Ok(mut cache) = cache_events.write() {
+                                cache.insert(
+                                    (change.symbol, change.instrument_type),
+                                    (value, Instant::now()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         Self {
-            broker: Arc::new(Mutex::new(broker)),
+            broker,
             rt: Arc::new(rt),
             name,
+            commission_cache,
         }
     }
 }
@@ -380,36 +417,51 @@ impl Client {
         to_py(py, &ticks)
     }
 
-    /// Recibe cambios de comisión publicados por IQ Option durante `seconds`.
-    /// Devuelve symbol, instrument_type y commission_value; no ejecuta órdenes.
-    #[pyo3(signature = (seconds=1.0))]
-    fn commission_changes(&self, py: Python<'_>, seconds: f64) -> PyResult<PyObject> {
-        let broker = Arc::clone(&self.broker);
-        let rt = Arc::clone(&self.rt);
-        let cambios = py
-            .allow_threads(move || {
-                rt.block_on(async move {
-                    let b = broker.lock().await;
-                    let mut eventos = b.events().await?;
-                    let deadline =
-                        tokio::time::Instant::now() + Duration::from_secs_f64(seconds.max(0.1));
-                    let mut salida = Vec::new();
-                    loop {
-                        let restante = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if restante.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout(restante, eventos.next()).await {
-                            Ok(Some(Event::CommissionChanged(cambio))) => salida.push(cambio),
-                            Ok(Some(_)) => {}
-                            Ok(None) | Err(_) => break,
-                        }
-                    }
-                    Ok::<_, BrokerError>(salida)
-                })
-            })
-            .map_err(broker_error)?;
-        to_py(py, &cambios)
+    /// Lee el último payout observado sin bloquear el mutex del bróker.
+    /// El payout se deriva de la comisión: 100 - commission_value.
+    #[pyo3(signature = (symbol, instrument_type, max_age_ms=5000))]
+    fn latest_commission(
+        &self,
+        py: Python<'_>,
+        symbol: String,
+        instrument_type: String,
+        max_age_ms: u64,
+    ) -> PyResult<PyObject> {
+        let cache = Arc::clone(&self.commission_cache);
+        let salida = py.allow_threads(move || {
+            let guard = match cache.read() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return serde_json::json!({
+                        "found": false,
+                        "fresh": false,
+                        "error": "commission_cache_poisoned"
+                    });
+                }
+            };
+            match guard.get(&(symbol.clone(), instrument_type.clone())) {
+                Some((commission, received_at)) => {
+                    let age_ms = received_at.elapsed().as_millis() as u64;
+                    serde_json::json!({
+                        "found": true,
+                        "symbol": symbol,
+                        "instrument_type": instrument_type,
+                        "commission_value": commission,
+                        "payout_percent": 100.0 - commission,
+                        "age_ms": age_ms,
+                        "fresh": age_ms <= max_age_ms
+                    })
+                }
+                None => serde_json::json!({
+                    "found": false,
+                    "symbol": symbol,
+                    "instrument_type": instrument_type,
+                    "fresh": false,
+                    "max_age_ms": max_age_ms
+                }),
+            }
+        });
+        json_to_py(py, &salida)
     }
 
     /// Compra rise/fall (`direction="call"` o `"put"`). Devuelve el id de orden.
